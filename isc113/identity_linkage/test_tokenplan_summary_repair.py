@@ -23,6 +23,8 @@ class SummaryClient:
 
     def call_portrait(self, method, request, validate):
         self.calls.append(method)
+        assert request['response_format']['type'] == 'json_schema'
+        assert request['response_format']['json_schema']['strict'] is True
         runner.save(self.folder / f'{method}_request.json', request)
         prediction = validate(self.responses[method])
         return prediction, method
@@ -46,28 +48,22 @@ class SummaryRepairTests(unittest.TestCase):
             self.assertEqual(final, [portrait('R1', '已表达第五项', 'U001', 'U002', 'U003', 'U004', 'U005')])
             self.assertTrue(runner.verify_summary_stages(folder, self.inputs, unique)['exact_partition'])
 
-    def test_repeated_first_stage_cutoffs_switch_to_json_object_and_replay(self):
+    def test_accepted_first_stage_json_object_checkpoint_still_replays(self):
         unique = [attribute('U1', '有猫')]
         first = dict(portraits=[portrait('R1', '有猫', 'U1')], limitations='')
         payload = runner.portrait_payload(runner.portraits.compact_summary_request(unique), self.inputs)
-        task = runner.digest(dict(name='filtered_repeat/summary', endpoint=runner.ENDPOINT, payload=payload))
-        cutoff = dict(event='complete', task_id=task, http_status=200, valid=False,
-                      error='JSONDecodeError: Unterminated string starting at: line 1 column 47')
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            runner.save(folder / 'summary_request.json', payload)
-            ledger = folder / 'attempts.jsonl'
-            ledger.write_text((json.dumps(cutoff) + '\n') * runner.SUMMARY_STAGE1_JSON_AFTER_CUTOFFS,
-                              encoding='utf-8')
-            client = SummaryClient(folder, dict(summary_stage1_json=first))
+            saved = dict(payload, response_format={'type': 'json_object'})
+            runner.save(folder / 'summary_stage1_json_request.json', saved)
+            runner.save(folder / 'summary_stage1_raw.json', dict(prediction=first, task_id='legacy'))
+            client = SummaryClient(folder, {})
             runner.generate_summary(folder, self.inputs, client, unique)
-            self.assertEqual(client.calls, ['summary_stage1_json'])
-            self.assertEqual(runner.load(folder / 'summary_request.json'), payload)
-            self.assertEqual(runner.load(folder / 'summary_stage1_json_request.json'),
-                             dict(payload, response_format={'type': 'json_object'}))
+            self.assertEqual(client.calls, [])
+            self.assertEqual(runner.load(folder / 'summary_stage1_json_request.json'), saved)
             self.assertTrue(runner.verify_summary_stages(folder, self.inputs, unique)['exact_partition'])
 
-    def test_repeated_missing_patch_fields_switch_to_schema_without_regenerating_stage_one(self):
+    def test_omission_patch_uses_schema_from_first_attempt_and_on_resume(self):
         unique = [attribute(f'U{i:03}', f'属性 {i}') for i in range(1, 6)]
         first = dict(portraits=[portrait('R1', '画像', 'U001', 'U002', 'U003', 'U004')], limitations='')
         bad_patch = dict(portraits=[dict(portrait_id='R1', statement='补入第五项')])
@@ -78,16 +74,12 @@ class SummaryRepairTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Bad second-stage patch fields'):
                 runner.generate_summary(folder, self.inputs, initial, unique)
             payload = runner.load(folder / 'summary_stage2_v2_request.json')
-            task = runner.digest(dict(name='filtered_repeat/summary_stage2_v2', endpoint=runner.ENDPOINT, payload=payload))
-            failure = dict(event='complete', task_id=task, http_status=200, valid=False,
-                           error='ValueError: Bad second-stage patch fields')
-            (folder / 'attempts.jsonl').write_text(
-                (json.dumps(failure) + '\n') * runner.SUMMARY_STAGE2_SCHEMA_AFTER_BAD_PATCHES, encoding='utf-8')
-            resumed = SummaryClient(folder, dict(summary_stage2_v2_schema=patch))
+            schema = payload['response_format']['json_schema']['schema']
+            self.assertIn('added_unique_ids', schema['properties']['portraits']['items']['required'])
+            resumed = SummaryClient(folder, dict(summary_stage2_v2=patch))
             runner.generate_summary(folder, self.inputs, resumed, unique)
-            self.assertEqual(resumed.calls, ['summary_stage2_v2_schema'])
-            self.assertEqual(runner.load(folder / 'summary_stage2_v2_schema_request.json'),
-                             dict(payload, response_format=runner.SUMMARY_REPAIR_RESPONSE_FORMAT))
+            self.assertEqual(resumed.calls, ['summary_stage2_v2'])
+            self.assertEqual(runner.load(folder / 'summary_stage2_v2_request.json'), payload)
             report = runner.verify_summary_stages(folder, self.inputs, unique)
             self.assertEqual(report['repaired_count'], 1)
             self.assertTrue(report['exact_partition'])
@@ -289,10 +281,9 @@ class SummaryRepairTests(unittest.TestCase):
         unique = [attribute(f'U{i}', f'属性 {i}') for i in range(1, 5)]
         prediction = dict(portraits=[portrait('R1', '有猫', 'U1', 'U1', 'U2', 'U3', 'U4')],
                           limitations='')
-        payload = runner.portrait_payload(runner.portraits.compact_summary_request(unique), self.inputs)
-        name = 'filtered_repeat/summary'
+        payload = runner.summary_first_request(self.inputs, unique)
 
-        def ledger_row(request, valid):
+        def ledger_row(name, request, valid):
             return dict(
                 event='complete', logical_name=name, http_status=200, valid=valid,
                 attempt=1, elapsed_seconds=0.0,
@@ -300,27 +291,33 @@ class SummaryRepairTests(unittest.TestCase):
                 body=dict(choices=[dict(finish_reason='stop', message=dict(content=json.dumps(prediction)))]),
             )
 
-        for budget in (runner.PREVIOUS_PORTRAIT_MAX_TOKENS, runner.PORTRAIT_MAX_TOKENS):
-            with self.subTest(budget=budget), TemporaryDirectory() as tmp:
+        for method, old_mode in (('summary', None), ('summary_stage1_json', {'type': 'json_object'})):
+            with self.subTest(method=method), TemporaryDirectory() as tmp:
                 folder = Path(tmp)
-                saved = dict(payload, max_tokens=budget)
-                runner.save(folder / 'summary_request.json', saved)
+                saved = dict(payload, max_tokens=runner.PREVIOUS_PORTRAIT_MAX_TOKENS)
+                if old_mode is None:
+                    del saved['response_format']
+                else:
+                    saved['response_format'] = old_mode
+                path = folder / f'{method}_request.json'
+                runner.save(path, saved)
+                name = f'filtered_repeat/{method}'
                 (folder / 'attempts.jsonl').write_text(
-                    json.dumps(ledger_row(saved, False)) + '\n', encoding='utf-8')
+                    json.dumps(ledger_row(name, saved, False)) + '\n', encoding='utf-8')
                 client = runner.DeferredClient('test-token', folder, runner.ENDPOINT)
 
                 def validate(obj):
                     return runner.validate_stage1(obj, self.inputs, unique)
 
                 with patch.object(client, 'send_current', return_value=(prediction, 'fresh')) as send:
-                    self.assertEqual(client.call_portrait('summary', payload, validate), (prediction, 'fresh'))
+                    self.assertEqual(client.call_portrait(method, payload, validate), (prediction, 'fresh'))
                     send.assert_called_once_with(name, payload, validate)
-                self.assertEqual(runner.load(folder / 'summary_request.json'), payload)
+                self.assertEqual(runner.load(path), payload)
 
-                accepted = ledger_row(payload, True)
+                accepted = ledger_row(name, payload, True)
                 client.clients[client.epoch].append(accepted)
                 with patch.object(client, 'send_current') as send:
-                    recovered = client.call_portrait('summary', payload, validate)
+                    recovered = client.call_portrait(method, payload, validate)
                     self.assertEqual(recovered, (prediction, accepted['task_id']))
                     send.assert_not_called()
 

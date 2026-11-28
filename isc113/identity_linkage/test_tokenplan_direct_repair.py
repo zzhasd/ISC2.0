@@ -36,9 +36,24 @@ class DirectRepairTests(unittest.TestCase):
             profile('R4', EXACT_QUOTE, 1),
         ], limitations='')
         client = Mock()
-        client.call_portrait.side_effect = lambda method, request, validate, **kwargs: (validate(prediction), 'direct')
+
+        def generate(method, request, validate, **kwargs):
+            self.assertEqual(method, 'direct')
+            response_format = request['response_format']
+            self.assertEqual(response_format['type'], 'json_schema')
+            schema = response_format['json_schema']['schema']
+            evidence = schema['properties']['portraits']['items']['properties']['evidence']
+            self.assertEqual(evidence['minItems'], 1)
+            self.assertEqual(evidence['items']['properties']['turn_id']['type'], 'integer')
+            return validate(prediction), 'direct'
+
+        client.call_portrait.side_effect = generate
 
         def review(name, request, validate):
+            response_format = request['response_format']
+            self.assertEqual(response_format['type'], 'json_schema')
+            schema = response_format['json_schema']['schema']
+            self.assertEqual(schema['properties']['decision']['enum'], ['repair', 'reject'])
             packet = json.loads(request['messages'][1]['content'])
             pid = packet['portrait_id']
             if pid == 'R3':
