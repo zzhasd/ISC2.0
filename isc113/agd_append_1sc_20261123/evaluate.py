@@ -31,8 +31,8 @@ transport.ROOT = ROOT
 transport.WORK = WORK
 
 
-def prepare():
-    base = BASE / 'scored_eval'
+def prepare(baseline_dir=None):
+    base = baseline_dir if baseline_dir is not None else BASE / 'scored_eval'
     data = agd.read(base / 'data.json')
     agd.METHODS = data['methods'] | METHODS
     agd_prompt = agd.read(BASE / 'judge_prompt_manifest.json')

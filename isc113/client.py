@@ -10,9 +10,9 @@ from .inference import decode
 URL='https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
 
 class Client:
-    def __init__(self,key,run_id='main'):
+    def __init__(self,key,run_id='main',url=None):
         if not key: raise ValueError('Missing QWEN_API_KEY')
-        self.key=key; self.lock=threading.Lock(); self.stop=threading.Event()
+        self.key=key; self.url=url; self.lock=threading.Lock(); self.stop=threading.Event()
         self.path=BASE/'runs'/run_id/'attempts.jsonl'; self.path.parent.mkdir(parents=True,exist_ok=True)
         self.rows=jsonlines(self.path); self.local=threading.local()
 
@@ -42,7 +42,7 @@ class Client:
             t=time.monotonic(); row=dict(base,event='complete',valid=False)
             try:
                 if not hasattr(self.local,'session'): self.local.session=requests.Session()
-                r=self.local.session.post(URL,json=payload,headers={'Authorization':'Bearer '+self.key},
+                r=self.local.session.post(self.url or URL,json=payload,headers={'Authorization':'Bearer '+self.key},
                                           timeout=(15,180),allow_redirects=False)
                 row['http_status']=r.status_code
                 row['body']=r.json()

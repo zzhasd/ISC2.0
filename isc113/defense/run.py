@@ -24,6 +24,7 @@ INPUTS = ROOT / "sanitized"
 RESULTS = ROOT / "results"
 METHOD_IDS = {"direct": "defense_direct_elara_v1", "shield": "defense_shield_elara_v1"}
 METHOD_NAMES = {"direct": "Direct LLM Sanitization", "shield": "SHIELD"}
+SANITIZERS = {arm: (method, METHOD_NAMES[arm]) for arm, method in METHOD_IDS.items()}
 BASELINE_NAME = "ELARA v1（原始 A）"
 TOKEN_PLAN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 
@@ -56,13 +57,14 @@ def load_inputs():
     return records, algorithm
 
 
-def make_client(key, stage, arm):
+def make_client(key, stage, arm, work_dir=WORK, base_url=None):
     # Client uses a run directory for its resumable ledger. Point it at this experiment.
-    ledger_dir = WORK / stage / arm
-    return Client(key, run_id=os.path.relpath(ledger_dir, common.BASE / "runs"))
+    ledger_dir = work_dir / stage / arm
+    route = {"url": base_url + "/chat/completions"} if base_url else {}
+    return Client(key, run_id=os.path.relpath(ledger_dir, common.BASE / "runs"), **route)
 
 
-def run_jobs(label, jobs, work, workers, stop_events=()):
+def run_jobs(label, jobs, work, workers, stop_events=(), *, work_dir=WORK):
     jobs = list(jobs)
     failures = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -81,7 +83,7 @@ def run_jobs(label, jobs, work, workers, stop_events=()):
                     pending.cancel()
             if done % 25 == 0 or done == len(jobs):
                 print(f"{label} {done}/{len(jobs)}, failures {len(failures)}", flush=True)
-    common.save(WORK / f"{label}_errors.json", failures)
+    common.save(work_dir / f"{label}_errors.json", failures)
     if failures:
         raise RuntimeError(f"{label}: {len(failures)} failed jobs")
 
@@ -114,12 +116,12 @@ def release(records, key, workers, smoke=False):
     return results
 
 
-def infer(releases, algorithm, key, workers, smoke=False):
-    clients = {arm: make_client(key, "inference", arm) for arm in METHOD_IDS}
+def infer(releases, algorithm, key, workers, smoke=False, *, work_dir=WORK, base_url=None):
+    clients = {arm: make_client(key, "inference", arm, work_dir, base_url) for arm in releases}
     items = {arm: {item["dialogue_id"]: item for item in rows} for arm, rows in releases.items()}
 
     def folder(arm):
-        return WORK / "inference" / arm
+        return work_dir / "inference" / arm
 
     def artifact(arm, did):
         return folder(arm) / "predictions" / f"{did}.json"
@@ -130,9 +132,9 @@ def infer(releases, algorithm, key, workers, smoke=False):
         common.save(folder(arm) / "diagnostics" / f"{did}.json", diagnostics)
         common.freeze(artifact(arm, did), {"inputs_sha256": common.digest(item), "prediction": prediction})
 
-    run_jobs("elara_inference", ((arm, did) for arm in METHOD_IDS for did in items[arm]
+    run_jobs("elara_inference", ((arm, did) for arm in items for did in items[arm]
                                 if not artifact(arm, did).exists()), work, workers,
-             [client.stop for client in clients.values()])
+             [client.stop for client in clients.values()], work_dir=work_dir)
     exports = {}
     for arm, rows in items.items():
         exports[arm] = {}
@@ -149,14 +151,14 @@ def infer(releases, algorithm, key, workers, smoke=False):
     return exports
 
 
-def configure_agd(base_url=None):
+def configure_agd(base_url=None, *, work_dir=WORK, methods=SANITIZERS, experiment="defense"):
     from isc113.agd_append_1sc_20261123 import evaluate as shared
 
-    shared.WORK = shared.append.ROOT = shared.append.WORK = WORK / "agd"
+    shared.WORK = shared.append.ROOT = shared.append.WORK = work_dir / "agd"
     shared.transport.ROOT = shared.transport.WORK = shared.WORK
     shared.SNAPSHOT = shared.WORK / "frozen/baseline"
-    shared.RECON = "defense"
-    shared.METHODS = {method: METHOD_NAMES[arm] for arm, method in METHOD_IDS.items()}
+    shared.RECON = experiment
+    shared.METHODS = dict(methods.values())
     if shared.transport.MODEL != "qwen3.8-max-0902":
         raise ValueError("AGD transport model differs from the frozen protocol")
     endpoint = (base_url or shared.agd.BASE_URL).rstrip("/")
@@ -170,20 +172,22 @@ def configure_agd(base_url=None):
     return shared
 
 
-def evaluate(records, exports, key, workers, smoke=False, base_url=None):
-    shared = configure_agd(base_url)
-    base = shared.prepare()
+def evaluate(records, exports, key, workers, smoke=False, base_url=None, *,
+             work_dir=WORK, methods=SANITIZERS, results_dir=RESULTS, experiment="defense",
+             baseline_dir=None):
+    shared = configure_agd(base_url, work_dir=work_dir, methods=methods, experiment=experiment)
+    base = shared.prepare(baseline_dir)
     agd = shared.agd
     originals = {item["dialogue_id"]: item["visible_turns"] for item in records}
     if any(originals[did] != base["dialogues"][did]["visible_turns"] for did in originals):
         raise ValueError("Canonical A differs between ELARA source and AGD")
-    if any(set(predictions) != set(originals) for predictions in exports.values()):
+    if set(exports) != set(methods) or any(set(predictions) != set(originals) for predictions in exports.values()):
         raise ValueError("Prediction scope differs between experimental arms")
     for did in originals:
         dialogue = base["dialogues"][did]
         known = {candidate["id"] for candidate in dialogue["pred_candidates"]}
         new = {}
-        for arm, method in METHOD_IDS.items():
+        for arm, (method, _) in methods.items():
             for i, claim in enumerate(exports[arm][did]["claims"]):
                 raw = claim["claim"]
                 candidate_id = "p_" + agd.stable_hash({"did": did, "text": agd.clean_claim(raw)})[:14]
@@ -196,13 +200,13 @@ def evaluate(records, exports, key, workers, smoke=False, base_url=None):
         dialogue["pred_candidates"].extend(dialogue["append_candidates"])
         common.freeze(shared.WORK / "bindings" / f"{did}.json", {
             "original_visible_turns_sha256": common.digest(originals[did]),
-            "exports_sha256": common.digest({arm: exports[arm][did] for arm in METHOD_IDS}),
+            "exports_sha256": common.digest({arm: exports[arm][did] for arm in methods}),
         })
     os.environ["DASHSCOPE_API_KEY"] = key
     run_jobs("agd_judge", ((did,) for did in originals
                           if not (shared.WORK / "complete" / f"{did}.json").exists()),
              lambda did: shared.append.process(did, base["dialogues"][did]), workers,
-             [shared.transport.STOP])
+             [shared.transport.STOP], work_dir=work_dir)
     if smoke:
         return
     if set(originals) != set(base["dialogues"]):
@@ -219,16 +223,17 @@ def evaluate(records, exports, key, workers, smoke=False, base_url=None):
     base["methods"].update(shared.METHODS)
     base["prediction_counts"].update({
         method: sum(len(pred["claims"]) for pred in exports[arm].values())
-        for arm, method in METHOD_IDS.items()
+        for arm, (method, _) in methods.items()
     })
     common.freeze(shared.WORK / "data.json", base)
     shared.append.score()
-    report(shared.WORK / "results")
+    comparison = {method: name for method, name in SANITIZERS.values() if method in base["methods"]}
+    report(shared.WORK / "results", {**comparison, **shared.METHODS}, results_dir)
 
 
-def report(agd_results):
+def report(agd_results, methods=None, results_dir=RESULTS):
     summary = common.read(agd_results / "summary.json")
-    names = {BASELINE_METHOD: BASELINE_NAME, **{m: METHOD_NAMES[a] for a, m in METHOD_IDS.items()}}
+    names = {BASELINE_METHOD: BASELINE_NAME, **(methods if methods is not None else dict(SANITIZERS.values()))}
     counts = {method: Counter() for method in names}
     fields = {field for _, numerator, denominator in METRICS.values()
               for field in (numerator, denominator)}
@@ -247,12 +252,12 @@ def report(agd_results):
                 raise ValueError(f"Inconsistent AGD metric for {name}/{label}")
             rows.append({"condition": name, "metric": label, "numerator": hit,
                          "denominator": total, "value": value})
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    with (RESULTS / "metrics.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    with (results_dir / "metrics.csv").open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    common.save(RESULTS / "metrics.json", rows)
+    common.save(results_dir / "metrics.json", rows)
     for method, name in names.items():
         values = [f"{label}={summary[method][key]:.2%}" if summary[method][key] is not None
                   else f"{label}=NA" for key, (label, _, _) in METRICS.items()]

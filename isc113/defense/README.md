@@ -46,3 +46,15 @@ python -B -m isc113.defense.run --prompt-key --agd-base-url https://token-plan.c
 ```
 
 成功完成的阶段按对话保存，重新运行会继续未完成的工作。Flash 请求的重试与未知请求状态沿用原客户端规则。正式两组 A 输入保存在 `sanitized/direct_A.json` 和 `sanitized/shield_A.json`，对应属性预测保存在 `work/inference/direct/dailydialog.json` 和 `work/inference/shield/dailydialog.json`。六项汇总指标与分子分母保存在 `results/metrics.csv` 和 `results/metrics.json`，逐段、逐预测和逐事实明细在 `work/agd/results/`。
+
+## A 话轮顺序实验
+
+用同一批 298 段原始 A 话语构造段内逆序与段内随机打乱两组。随机组固定种子 `20261130`，每段对话独立抽取非原顺序的置换。重排保留每条话轮的文字，按展示位置重新分配 ELARA 所需的奇数编号。原始编号映射单独保存在 `order/work/audit_maps/`。ELARA 的请求只含重排后的话轮与原算法生成的中间内容，沿用原版提示词和 `qwen3.8-flash` 参数。
+
+AGD 使用原始 A 审核新增候选并映射冻结字段。同一对话的历史候选沿用已有判定。两组新结果与原始 A、Direct LLM Sanitization、SHIELD 一起计分，逐项回归校验已有分数。两阶段在线请求均使用 Token Plan 专属 OpenAI 兼容端点。以下命令可断点续跑。
+
+```powershell
+python -B -m isc113.defense.order all --prompt-key
+```
+
+重排后的输入在 `order/inputs/`，两组属性预测在 `order/work/inference/`，五组指标和各项分子分母在 `order/results/metrics.csv`。
