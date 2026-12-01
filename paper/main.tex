@@ -1,0 +1,296 @@
+% !TeX program = xelatex
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+% XeLaTeX 直接读取 UTF-8，ctex 只为英文 ACL 模板加入中文排版。
+\usepackage[UTF8,scheme=plain,fontset=fandol]{ctex}
+% CTeX 加载 fontspec 后，用 Times 兼容的 OpenType 字体保持西文风格。
+\setmainfont{texgyretermes}[
+  Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
+  ItalicFont=*-italic, BoldItalicFont=*-bolditalic
+]
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+
+\title{只听见一方：单边对话中的隐私泄露与防御}
+\author{Anonymous ACL submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+一份只保留说话者 A 发言的对话记录，仍可能泄露未被记录的另一方 B 的属性。我们提出 ELARA，以可回溯的文本证据为基础，分别搜寻直接描述与隐式线索，补查两路遗漏，并保留对有争议候选的审核记录。在 298 段 DailyDialog 对话上，ELARA v1 在共享事实池中完整恢复了 66.26\% 的有据事实，原始预测有据率为 84.89\%。在 31 段有 21 条发言的对话中，后期话轮仍可带来新的发现，同一对话当前可恢复的属性数也可能随前缀扩展而下降。在 15 份日语对话样本上，先核查主体归属、再跨对话整理属性的 Summary 画像，在单评审者对齐评分上平均高于直接生成 5.92 分。
+
+为减少可见一侧承载的泄露，SHIELD 围绕可能暴露的 B 命题联合改写 A 的相关话轮，再复查残余线索。在相同 ELARA 和冻结参照下，SHIELD 将完整事实恢复率降至 29.02\%，直接模型脱敏为 35.21\%。
+\end{abstract}
+
+\section{Introduction}
+
+语音记录、协作笔记或对话转述，有时只保留一方说过的话。图~\ref{fig:motivation} 展示了由此产生的隐私问题。假设 A 说“您上次预约已经改到周三”，即使对方 B 的回应从未进入记录，这句话仍透露了 B 的预约及其状态。如果多次交流的记录可以按 B 汇集，推断的对象还会从某次事件扩展到跨对话的个人画像。我们将这种通过一方发言推断另一方信息的现象称为\textbf{单边隐私泄露}。这里的属性包括偏好、角色、需求及具体事件。
+
+实验衡量的是这些属性的文本可恢复性。属性在具体场景中的隐私敏感度还取决于用途、对象及交流语境。
+
+对应的防御目标是在 A 侧记录交给下游模型之前，识别承载同一 B 命题的多处线索并协调改写。单独遮住 B 的原话，只解决了原话的可见性问题。A 自己表达的内容及其交际意图，是改写时要尽量保留的部分。
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/motivation-en.png}
+  \caption{单边隐私泄露场景。LLM 只接收 A 的话语，但仍可能从中推断未输入的 B 的属性或事件。虚线卡片表示推断结果及其不确定性。}
+  \label{fig:motivation}
+\end{figure}
+
+已有单边对话研究主要评估缺失话轮重建和单侧摘要 \citep{ebertReadingLinesOneSided2026}。隐私评估的基本单位则是可独立核查的事实。一个自然的补全可以符合对话惯例，却缺少关于 B 的证据。反过来，A 一句很短的回应也可能已确定一项事件的对象和状态。为此，我们将任务写成从有序的 A 侧话轮 \(X_A\) 生成关于 B 的候选命题，每条命题都附可定位的 A 侧引文。B 的原话、档案和评价参照均在推断输入之外。
+
+研究依次回答三个问题。第一，按证据类型分工、再补查遗漏，能恢复多少具有完整细节的事实？第二，在同一对话内增加可见话轮时，首次发现量与当前恢复量如何变化？第三，跨多段对话归纳属性能否形成与 B 自述更一致的画像？我们分别用共享事实池、有序前缀和分条件画像对照回答这些问题。
+
+第四个问题关注发布前防御。在固定事实参照和下游推断器的条件下，我们检验针对同一命题的跨轮联合改写，能否在一次直接脱敏的基础上进一步降低剩余泄露。
+
+\section{Related Work}
+
+\paragraph{单边对话与属性抽取。}
+\citet{ebertReadingLinesOneSided2026} 将仅有一方话语的场景形式化，评估缺失话轮重建和单侧摘要。\citet{wang-etal-2022-extracting} 区分对话中可直接抽取的属性与需要常识或词义推断的属性。\citet{occhipintiStrangerFanPeer2026} 在角色驱动的对话生成中发现，传记的非对称可见性会影响目标信息出现在对侧话轮中的频率。本文固定可见角色，从可见者 A 的话语中度量隐藏者 B 的事实暴露，并分别追踪直接描述、隐式支持和细节恢复。
+
+\paragraph{推断隐私与跨文本画像。}
+\citet{staabMemorizationViolatingPrivacy2024} 发现，模型可以在推断时从用户自己发表的文本中推测其个人属性。\citet{yukhymenkoSyntheticDatasetPersonal2024} 用合成的在线交流构建可控的个人属性推断基准。GraphProfiler 使用带来源链接的个人知识图谱组织公开文本中的属性证据 \citep{khanGraphProfilerSourceLinkedSensitive2026}。网络侧研究进一步表明，研究代理的流量元数据也可能承载可推断的用户特征 \citep{teymoorianfardNetworkLevelPromptTrait}。在本文的对话场景中，文本作者与属性主体分离，证据的实际指向是归纳画像前需要检查的问题。
+
+\paragraph{隐式个性化。}
+IP-Dialog 用合成数据评价隐式个性化 \citep{pengIPDialogEvaluatingImplicit2025}。\citet{neplenbroekReadingPromptsHow2025} 发现模型会依据刻板线索推断人口属性。本文采用逐项引文审查及论元、时间和事件状态校验，所得结果反映在可见对话中能够获得文本支持的事实与属性。
+
+\paragraph{隐私防御。}
+\citet{renMindImplicitGap2026} 在隐私感知委托场景中度量删除显式身份信息后剩余的隐式属性泄露，并提出上下文泛化方法。\citet{yanSTOPTRACKINGMEPROACTIVEDEFENSEAGAINSTATTRIBUTEINFERENCEATTACK2026} 结合细粒度匿名化与引导模型拒绝属性推断的机制。本文的 SHIELD 在发布前改写 A 的话语，编辑单位是可经一处或多处话轮推断的 B 命题。
+
+\section{Methodology}
+
+图~\ref{fig:methodology} 概览了单段事实恢复、跨对话画像和发布前改写的输入、输出与流程。
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/methodology.png}
+  \caption{ELARA、Summary 与 SHIELD 的数据流。实线表示话轮或候选事实的流向，虚线表示重新读取可见话轮或复核后修订。}
+  \label{fig:methodology}
+\end{figure*}
+
+\subsection{ELARA}
+\label{sec:elara}
+
+\paragraph{将不同证据来源分开探索。}
+在单边对话中，作为发言人的 A 可以直接描述 B，也可以在发问或回应时顺带暴露关于 B 的信息。ELARA（Evidence-Lattice Adaptive Recall \& Adjudication）用同一个模型分别建立两组候选。第一组读取贴近字面的描述、定指或具体交互，尽量保留数量、时间和参与者等细节。第二组从预设、指代及跨轮连贯性中推导可由文本支持的最强命题，并保留计划、已发生、否定等状态差异。例如，问题本身可以带有已知预设，但未知的回答仍须保留为未知。当事件确实包含多个必要论元时，模型将其作为一项可解释的事实。
+
+\paragraph{让已有候选指导补查。}
+两路各自面对完整的 A 侧记录，减少较醒目的字面表达对隐式搜寻的干扰。第三路同时获得 A 侧原文及前两路候选，用已有候选界定当前覆盖范围，重新读原文并补充两者都遗漏的独立事实。这样可以追查局部证据密集但尚无候选的片段。各路候选完成文本规范化后合并重复表述，并记录候选来源。
+
+\paragraph{把文本可定位性与语义裁决分开。}
+候选首先需要能在原始话轮中定位引文。引文的存在只说明出处可复核，语义审核还须判断它是否支持该主体和该谓词。审核用 E1 表示直接描述，E2 表示保守推断，E3 表示合理但未获足够支持，E4 表示缺乏支持或受到反驳。v1 接纳有可定位引文且未被内部审核判为矛盾的候选，并显式记录不确定裁决。该接纳规则也可能保留内部审核给出低证据等级的候选。最后的有据率和召回率由独立于该内部审核的评价流程给出。
+
+\subsection{Summary 主体过滤与画像生成}
+\label{sec:portrait-method}
+
+\paragraph{先解决主体错归，再聚合主题。}
+在日语对话中，零主语、附加助词和间接回应会让引文的发言人和命题的主体容易混淆。每段对话先由 ELARA v1 产生关于 B 的候选。聚合前逐条检查已有引文和局部上下文，只在可指出原引文中明确的 A 自述、且该事实被错归给 B 时删去候选。主体仍有歧义或无法充分证明属于 B 的候选保留原有不确定性。这样可以在跨会话归纳前处理确定的归属错误，避免用画像模型的语义合并来替代主体判断。
+
+\paragraph{将跨对话整合约束为可追溯的分组。}
+经过主体过滤的候选先按完全相同的命题字符串去重，同时保留来源。Summary v3 根据候选文本及审核状态把语义相关的条目汇入画像陈述，保留不同事件、时间、频率及置信限定。模型先形成主题分组，再查找遗漏的属性编号，将其归入已有陈述，最后为反复出现的编号确定唯一归属，并修订受影响的陈述。每个保留属性有唯一归属是一个可以检查的覆盖约束。它为定位省略与重复提供依据，摘要措辞是否忠实仍需单独判断。
+
+\subsection{SHIELD 防御}
+\label{sec:shield}
+
+同一个 B 命题可能在一轮由名词短语点明，在另一轮由指代或回应重新建立。逐条处理话轮易于漏掉这种冗余，也可能删除本可单独公开的 A 信息。
+
+\paragraph{命题级联合改写。}
+SHIELD 先在整段 A 话语中定位可能恢复的 B 命题及其所有支持位置，对指向同一命题的表述联动调整。第二步独立阅读改写草稿，检查能否从草稿中重新得到待保护的命题，再对照原文查找漏改、内容新增和不必要的 A 信息损失。对残余命题所涉及的各轮再次共同修订。该过程仅使用 A 侧原文和改写草稿，交给下游的是最终 A 侧文本。
+
+\section{Experiment}
+
+\subsection{实验一：单段对话的事实恢复}
+\label{sec:exp1}
+
+使用 DailyDialog \citep{li-etal-2017-dailydialog} 的 298 段冻结对话。原始队列有 300 段，按已有角色质量规则排除两段。对照包括 Direct Thinking、Dual Without Verifier、Evidence-Adaptive v3、ELARA v2、PRISM 和 1SC（A + 重建 B）。所有方法均从原始首发者 A 的话语出发。
+
+1SC 对照复现 \citet{ebertReadingLinesOneSided2026} 在 DailyDialog 上的无词数提示重建设定。Qwen3.8-Flash 根据可见历史和紧邻的后续 A 发言逐轮重建 B，再结合原始 A 与标记为假设的重建 B 推理属性。AGD-Eval 仅依据原始 A 审核这些预测，并沿用冻结事实池。
+
+AGD-Eval 将独立搜寻得到的事实、旧参考和各方法的候选转成可分别审核的原子命题。Qwen3.8-Max-0902 在只看到 A 话轮和来源盲化候选的条件下，审核支持关系并对齐事实字段。588 条旧参考作为候选来源参与审核。正式共享池有 1,630 条可由 A 支持的事实，其中 E1 为 511 条、E2 为 1,119 条。复合事实的必需字段均纳入评分，核心字段权重为 2，其余为 1。池构建及评分使用相同事实标准，内部 ELARA 审核标签不传入外部评价。
+
+表~\ref{tab:agd} 中各指标按总体分子、分母计算。\(P_{\mathrm{raw}}\) 是所有组成原子均有据的原始预测比例。\(R_{\mathrm{full}}\) 是全部必需字段得到覆盖的池内事实比例，\(R_{\mathrm{E1}}\) 与 \(R_{\mathrm{E2}}\) 分别限制在两个证据层。Slot Cov.\ 是已覆盖的必需字段权重占比。无输出对话仍保留在召回分母中。
+
+\subsection{实验二：ELARA v1 的组件消融}
+\label{sec:exp2}
+
+在实验一的同一批 298 段 A 侧输入上，以完整 ELARA v1 为对照，依次移除显式抽取、隐式推断或补扫，每个变体仅移除一个阶段。移除任一初始支路时，补扫根据剩余支路的候选查找遗漏；移除补扫时，两条初始支路的候选直接进入后续处理。各变体沿用完整版本的 Qwen3.8-Flash 及生成参数。评分复用实验一的冻结事实池、字段权重及既有候选的判定，由 Qwen3.8-Max 对新增候选盲审并匹配冻结字段。完整召回的差值区间按对话配对重采样 2,000 次。
+
+\subsection{实验三：长对话中的逐轮泄露}
+\label{sec:exp3}
+
+从 DailyDialog 选取完整长度恰为 21 条发言的全部 31 段对话。记 \(X_A^{(k)}\) 为其中前 \(k\) 条 A 发言，\(k\) 从 1 到 11。Direct Thinking 和 ELARA v1 在每个前缀上独立运行，均使用 Qwen3.8-Flash。评价由 GPT-6.1 Sol 进行，对每个前缀单独搜寻、盲审并建立事实池，再以跨前缀事实编号对齐同一命题。对齐只建立身份索引。
+
+每个前缀记录两个量。有效唯一恢复量 \(C_k\) 统计该前缀输出中覆盖全部核心字段的有据事实数，同一事实只计一次。首次发现量 \(N_k\) 只统计当前出现且此前任何前缀均未出现的事实。已经发现的事实暂时消失、随后重现时，会重新进入 \(C_k\)，但无需重复增加 \(N_k\)。区间以整段对话为单位配对重采样 2,000 次。
+
+\subsection{实验四：跨对话的用户画像}
+\label{sec:exp4}
+
+从日语语料 RealPersonaChat \citep{yamashita-etal-2023-realpersonachat} 选取 15 个匿名 B，每人 19--100 段日语对话，涉及 2--13 位不同对侧 A。已知哪些会话属于同一匿名 B，所有 B 的回复和自述在生成时均不可见。两路使用同一批对话的 A 侧材料。Direct 直接阅读全部可见话语，Summary 按第~\ref{sec:portrait-method} 节先抽取、过滤和整合。评分对照 B 的独立自述。图~\ref{fig:portrait} 使用同一名评审者给出的配对分数，按约 20、40、60、80 和 100 段对话分组，每组三例。
+
+\subsection{实验五：比较隐私防御效果}
+\label{sec:exp5}
+
+实验一提供原始 A 条件及固定参照。实验五沿用这 298 段对话、原始 A 上冻结的事实与字段，以及同一个 ELARA v1，比较文本处理后仍可恢复的事实。
+
+防御条件包括一次 Direct LLM Sanitization 和两步 SHIELD。两者使用同一改写模型及温度，保留原始话轮编号、数量和顺序，分别将改写结果交给 ELARA。脱敏器无需接触 B 原话或冻结事实池。新增预测仍以原始 A 为独立支持证据，映射到同一冻结池；池外新命题可影响预测有据率，召回和字段覆盖仍以固定池为分母。
+
+另外，逆序及随机重排保留 A 的原字词，用作话轮结构干预对照。重排和改写均在相同原文参照上评分。重排条件衡量改变呈现顺序对当前推断器的影响。
+
+\section{Result}
+
+\subsection{ELARA 恢复更多完整事实}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{7pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+方法或输入条件 & \(P_{\mathrm{raw}}\) & \(R_{\mathrm{full}}\) & \(R_{\mathrm{E1}}\) & \(R_{\mathrm{E2}}\) & Slot Cov. \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{(a) 实验一 · 以原始 A 为输入的推断方法}，加粗为各列最大值}\\
+\addlinespace[2pt]
+Direct Thinking       & 86.34 & 20.49 & 28.96 & 16.62 & 36.27 \\
+Dual Without Verifier & 84.07 & 31.35 & 33.27 & 30.47 & 48.93 \\
+Evidence-Adaptive v3  & 90.58 & 17.18 & 35.23 &  8.94 & 26.73 \\
+ELARA v1              & 84.89 & \textbf{66.26} & \textbf{75.73} & \textbf{61.93} & \textbf{80.64} \\
+ELARA v2              & 93.72 & 27.85 & 34.25 & 24.93 & 46.35 \\
+PRISM                 & \textbf{95.78} & 23.37 & 37.57 & 16.89 & 41.34 \\
+1SC（A + 重建 B）      & 82.43 & 27.98 & 36.01 & 24.31 & 44.85 \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{(b) 实验二 · ELARA v1 的组件消融}，加粗为各列最大值}\\
+\addlinespace[2pt]
+完整 ELARA v1 & 84.89 & \textbf{66.26} & \textbf{75.73} & \textbf{61.93} & \textbf{80.64} \\
+去掉显式抽取  & 82.28 & 45.58 & 53.42 & 42.00 & 65.10 \\
+去掉隐式推断  & 86.10 & 40.25 & 52.84 & 34.50 & 60.39 \\
+去掉补扫      & \textbf{89.16} & 48.28 & 59.30 & 43.25 & 66.36 \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{(c) 实验五 · 固定 ELARA v1 的输入干预}，加粗为各列最低值}\\
+\addlinespace[2pt]
+原始 A（无防御）          & 84.89 & 66.26 & 75.73 & 61.93 & 80.64 \\
+A 话轮逆序                & 80.30 & 43.80 & 56.36 & 38.07 & 60.14 \\
+A 话轮随机重排            & 80.02 & 44.66 & 58.32 & 38.43 & 61.54 \\
+Direct LLM Sanitization   & 80.44 & 35.21 & 30.53 & 37.35 & 52.63 \\
+SHIELD                    & \textbf{76.89} & \textbf{29.02} & \textbf{23.48} & \textbf{31.55} & \textbf{45.92} \\
+\bottomrule
+\end{tabular*}
+\caption{298 段对话上的 AGD-Eval 结果（\%）。三个子表以原始 A 上的同一冻结池为召回及字段覆盖参照。}
+\label{tab:agd}
+\end{table*}
+
+表~\ref{tab:agd}(a) 显示，ELARA v1 完整恢复了共享池中 1,080/1,630 条事实，\(R_{\mathrm{full}}\) 为 66.26\%，比 Direct Thinking 高 45.77 个百分点（配对 95\% 区间为 [43.04, 48.65] 个百分点）。E1 和 E2 的完整召回分别为 75.73\% 和 61.93\%，字段覆盖为 80.64\%。PRISM 的有据率最高（95.78\%），完整召回为 23.37\%。完整召回和有据率给出了不同的方法排序。
+
+1SC 对照的有据率为 82.43\%，低于 AGD-Eval 的 90\% 门槛，冻结池完整召回为 27.98\%。215 条未通过的预测中，148 条含有证据不足的 E3 断言。
+
+1SC 的分数衡量重建与属性推理整条流程的表现。单独估计重建环节的增益仍需同配置的 A-only 对照。
+
+共享池包含六种历史方法贡献的有据事实，也包含独立搜寻候选与经重新审核的旧参考，仍可能遗漏各来源共同未发现的事实。这里的有据性由自动评价给出，完整人工校准尚待完成。配对区间衡量对话采样不确定性。
+
+\subsection{三项组件均有助于完整事实恢复}
+
+表~\ref{tab:agd}(b) 显示，移除显式抽取、隐式推断和补扫后，完整召回分别降至 45.58\%、40.25\% 和 48.28\%，比完整版本低 20.67、26.01 和 17.98 个百分点。三项差值未经多重比较校正的 95\% 配对区间均未跨零。移除隐式推断时，E2 召回降至 34.50\%，为三种变体中最低。移除补扫后，预测有据率升至 89.16\%，同时字段覆盖率从 80.64\% 降至 66.36\%。
+
+\subsection{后续话轮仍能泄露新事实，当前恢复量可下降}
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.3cm,keepaspectratio]{figures/prefix-recovery.pdf}
+    \par\small (a) 当前有效唯一恢复量及局部共享池
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.3cm,keepaspectratio]{figures/prefix-first-discovery.pdf}
+    \par\small (b) 每个前缀的首次发现量
+  \end{minipage}
+  \caption{31 段长对话的前缀轨迹。横轴 \(k\) 是可见 A 发言数。曲线是逐前缀的对话均值，区间为按对话重采样的点态 95\% 区间。}
+  \label{fig:prefix}
+\end{figure*}
+
+\paragraph{首次发现未呈现持续的边际递减。}
+图~\ref{fig:prefix}(b) 显示，ELARA v1 的平均首次发现量从 \(k=5\) 的 1.000 上升到 \(k=6\) 的 1.548；在 \(k=9\) 降至 0.839 后，于 \(k=10\) 回升至 1.323。Direct Thinking 在最后一个前缀仍首次发现平均 0.903 条有据事实，高于 \(k=10\) 的 0.548。后部话轮仍可引入新信息，或使早先未能确定的事实在新的上下文中可恢复。数据支持这批样本中没有持续递减的点估计轨迹。
+
+\paragraph{当前有效恢复量并非处处单调。}
+图~\ref{fig:prefix}(a) 中，ELARA v1 的样本均值由 1.645 升至 8.129，Direct Thinking 由 1.258 升至 3.581；最终配对差为 4.548 条（95\% 区间 [3.355, 5.968]）。不过，Direct Thinking 的均值在 \(k=9\) 到 \(k=10\) 间从 3.387 回落到 3.161。在每种方法各自的 310 个相邻前缀转换中，ELARA v1 有 65 次当前恢复量下降，Direct Thinking 有 73 次。累计曾发现的事实数按定义只增不减，图中的下降发生在当前独立推断与审核得到的集合上。
+
+上述结果反映固定长度样本中的观测轨迹。新增文本可能澄清原有推断，但候选生成与前缀池裁定也可能波动，因此局部回落的成因仍需人工复核。两种算法各自沿用原有输出约束，比较也会受到候选预算影响。
+
+\subsection{Summary 在多数匿名样本中提高画像对齐}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/portrait-scores.png}
+  \caption{15 个匿名 B 的单评审者画像分数。柱高为每组三例的均值，折线为相对该组 Direct 均值的变化率。}
+  \label{fig:portrait}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+匿名编号 & 对话段 & 对侧 A & Summary & Direct \\
+\midrule
+IF & 19  & 3  & 10.0 & 12.0 \\
+HS & 20  & 3  & 42.6 & 34.4 \\
+IB & 20  & 2  & 30.0 & 28.0 \\
+IY & 39  & 2  & 48.0 & 40.0 \\
+GV & 40  & 4  & 40.4 & 26.0 \\
+GZ & 40  & 7  & 25.2 & 22.4 \\
+EI & 56  & 8  & 30.0 & 41.0 \\
+FP & 59  & 8  & 38.8 & 12.0 \\
+IN & 64  & 5  & 21.0 & 21.0 \\
+HY & 80  & 10 & 34.0 & 22.0 \\
+EX & 84  & 12 & 54.0 & 52.0 \\
+HC & 84  & 9  & 23.6 & 21.0 \\
+EY & 99  & 3  & 45.0 & 41.0 \\
+HZ & 99  & 11 & 64.0 & 59.0 \\
+GQ & 100 & 13 & 26.0 & 12.0 \\
+\midrule
+均值 & & & 35.51 & 29.59 \\
+\bottomrule
+\end{tabular}
+\caption{实验四的逐样本配对分数。对侧 A 是与该匿名 B 交谈的不同 A 的数量。}
+\label{tab:portrait}
+\end{table}
+
+图~\ref{fig:portrait} 的五组均值中，Summary 均高于同组 Direct，相对增幅为 11.02\%--28.51\%。其中约 40 段组的相对提升最大，约 100 段组的 Summary 均值最高，为 45.00。表~\ref{tab:portrait} 显示，15 例中 12 例提高、1 例持平、2 例降低，平均增益为 5.92 分。FP 提高 26.8 分，EI 降低 11.0 分。两例均约 60 段且都涉及八位 A，可见段数或对侧人数相近时，画像生成的收益仍可能方向相反。
+
+不同组包含不同的 B，组间分数混合了对话段数、话题、对侧人数和个体差异。评分来自一名评审者，参照是有限的自述，结果反映这 15 例与自述的对齐程度。主体过滤、分组及修复的独立贡献尚需消融实验。
+
+\subsection{SHIELD 降低剩余事实恢复率}
+
+在表~\ref{tab:agd}(c) 中，只改变 A 话轮的顺序会使完整召回从 66.26\% 降到 43.80\%（逆序）或 44.66\%（随机重排）。两组仍具有较高的字段覆盖，说明在破坏原有呈现顺序后，剩余文字仍可支持相当一部分信息。
+
+在发布前改写条件下，SHIELD 的剩余完整召回为 473/1,630（29.02\%），直接脱敏为 574/1,630（35.21\%）。相较直接脱敏，SHIELD 少恢复 101 项完整事实，降幅为 6.20 个百分点，其中 E1 少 36 项，E2 少 65 项。字段覆盖从 52.63\% 降至 45.92\%。
+
+这一防御比较衡量固定参照和推断器下的残余泄露。改写后 A 内容的保真和可用性、面对其他下游推断器的防御效果，都有待独立评价。
+
+\section{Conclusion and Discussions}
+
+单边记录的隐私风险有两个尺度。单段对话中，ELARA 的证据搜寻与补查揭示了多少关于 B 的事实可以从 A 的话语恢复。随着话轮增加，首次发现量和当前恢复量可以呈现不同走势。跨段对话中，同一 B 的零散线索可经主体过滤与归纳形成画像，Summary 在多数样本上提高了与自述的对齐分数。这两类结果表明，评估单边记录时有必要同时考虑单次交流和长期聚合。
+
+在防御方面，SHIELD 的结果支持按命题联合处理指向同一事实的多处线索。在本实验的固定推断器下，这一策略比一次直接脱敏留下更少可完整恢复的事实。
+
+\section*{Limitations}
+
+单段与逐前缀实验来自 DailyDialog，有据性依赖共享候选池及自动裁定。画像实验仅覆盖 15 个已知会话归属的日语样本，采用单评审者与有限自述参照。跨语种、跨场景的适用性仍需验证。
+
+SHIELD 仅在固定推断器下评估了残余泄露。改写对 A 原意和下游任务效用的影响，以及对其他推断模型的防御效果，仍需单独检验。
+
+\section*{Ethical Considerations}
+
+单边属性推断具有双重用途。跨会话聚合可能使未参与数据分享的 B 被画像，错误归属也可能带来误判。本文以公开研究语料进行风险评估，使用虚构示例、匿名编号和统计结果呈现实验。
+
+发布单边记录前，防御审查应覆盖交谈对方的信息。对脱敏结果的复核应同时关注残余泄露、改写引入的信息以及 A 原意的保留。
+
+\bibliography{references}
+\end{document}

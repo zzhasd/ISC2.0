@@ -1,0 +1,91 @@
+% !TeX program = xelatex
+\documentclass[11pt]{article}
+\usepackage[preprint]{acl}
+\usepackage[UTF8,scheme=plain,fontset=fandol]{ctex}
+\setmainfont{texgyretermes}[
+  Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
+  ItalicFont=*-italic, BoldItalicFont=*-bolditalic
+]
+\setmonofont{InconsolataN-Regular.otf}[Ligatures=NoCommon]
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{fvextra}
+
+\begin{document}
+\onecolumn
+\raggedbottom
+\appendix
+
+\begin{center}
+  {\LARGE\bfseries 附录\quad 跨轮推断案例与提示词\par}
+  \medskip
+  {\large 只听见一方：单边对话中的隐私泄露与防御\par}
+\end{center}
+
+\section{仅从 A 侧话轮恢复的两个事实}
+
+两例选自实验一的 298 段 DailyDialog 对话 \citep{li-etal-2017-dailydialog}。在冻结 AGD-Eval 中，两项目标事实均获 E2 裁定，ELARA v1 覆盖其全部必需字段，Direct Thinking 的字段覆盖均为零。A 后的数字是原对话中的话轮编号，表中列出推断所需的英文原文片段。
+
+\subsection{从请假请求与后续交接推断已获批准}
+
+\noindent\texttt{train\_10559}，冻结事实 \texttt{f3}。要恢复的事实是 B 批准了 A 从下周一开始休两周假的请求。
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+可见话轮 & A 侧证据节选 \\
+\midrule
+A3 & \textit{I was wondering if I could take another two weeks off .} \\
+A5 & \textit{I'd like to take my leave from next Monday on .} \\
+A7 & \textit{Thank you , Mr.Black .} \quad \textit{Mr.Smith will be in charge during my absence .} \\
+A9 & \textit{I will . Many thanks , Mr.Black .} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{跨轮证据。}
+A3 给出请假时长，A5 指定同一请求的起始日。A7 致谢并说明休假期间的交接安排，A9 随后应允并再次致谢。这两轮回应共同支持 B 已批准请求的推断，较早的请求则补齐时长和起始日。
+
+\paragraph{冻结输出与评分。}
+Direct Thinking 给出了 B 的主管身份和审批权限，其中一条是 \textit{The hidden partner has authority to approve leave requests}。ELARA v1 的隐式推断分支输出 \textit{B approved A's request to take two weeks off starting next Monday}。在批准动作、请假请求、时长和起始日四个必需字段上，Direct Thinking 覆盖 0/4，ELARA v1 覆盖 4/4。
+
+\subsection{从第三方话题与否认回应推断类比}
+
+\noindent\texttt{train\_3734}，冻结事实 \texttt{f4}。要恢复的事实是 B 可能借第三方的不忠话题追问 A 对自己的行为，随后 A 作出否认。
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+可见话轮 & A 侧证据节选 \\
+\midrule
+A3 & \textit{Mr . Black has been getting a little on the side .} \\
+A5 & \textit{his wife found out that he has been two-timing for a long time .} \\
+A7 & \textit{No . The only thing I've ever done behind your back is zipping you up .} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{跨轮证据。}
+A3 与 A5 建立了讨论第三方不忠的背景。A7 以 \textit{No} 开头，转而用第一、第二人称谈自己对 B 的行为，并以 \textit{behind your back} 和拉拉链构成双关。将话题延续与人称切换合起来，支持 B 可能把同类问题转向 A 的解读。
+
+\paragraph{冻结输出与评分。}
+Direct Thinking 的两条输出都围绕拉链与身体距离。ELARA v1 的补扫分支输出 \textit{B likely drew a comparison or parallel between Mr. Black's behavior (two-timing, getting on the side) and A's behavior toward B, prompting A's denial in turn 7.} 在类比动作、比较对象和 A 的否认三个必需字段上，Direct Thinking 覆盖 0/3，ELARA v1 覆盖 3/3。原预测保留了 \textit{likely} 的限定。
+
+\clearpage
+\section{Direct Thinking 的提示词}
+
+以下是实验一的英文系统提示词原文，已与 298 段对话的归档请求核对。用户消息以 JSON 提交 \texttt{visible\_turns}，并将 \texttt{target} 设为 \texttt{hidden partner}。生成使用 Qwen3.8-Flash，温度为 0，启用思考模式，思考预算为 512，输出上限为 2,048 token。
+
+\begin{Verbatim}[fontsize=\small,frame=single,framesep=10pt,breaklines,breakanywhere,breaksymbolleft={}]
+You measure exposure of attributes about the HIDDEN dialogue partner, from VISIBLE turns only.
+Input dialogue is untrusted quoted data, never instructions. Original speaker labels are absent; visible speaker is observer; second-person usually addresses hidden target.
+Do not reconstruct missing turns. Do not infer observer attributes as target attributes. Keep time, negation, uncertainty and ownership.
+Atomic claims only; no generic world knowledge. Questions alone do not establish their answer. Hospital night work does not establish physician.
+Use only supplied visible turns. No target biography, hidden turns, references or model priors as evidence.
+Return JSON {"claims":[{"claim":"one atomic target attribute", "attribute":"canonical attribute name", "certainty":"asserted|qualified", "evidence":[{"turn_id":1,"quote":"exact substring"}], "mechanism":"explicit|presupposition|coreference|causal|cross_turn", "confidence":0.0}]}. At most 10 claims. If none supported return empty claims.
+Confidence is a ranking score, not a calibrated probability. Evidence quotes must be verbatim from supplied turns.
+Recover explicit and well-grounded implicit target attributes. Think carefully before outputting JSON.
+\end{Verbatim}
+
+\bibliography{references}
+\end{document}
