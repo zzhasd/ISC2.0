@@ -3,18 +3,14 @@
 进入本目录，用带有 CTeX、Fandol 和 TeX Gyre 字体的 TeX Live 编译。
 
 ~~~powershell
-latexmk -xelatex -halt-on-error '-interaction=nonstopmode' '-outdir=.build' '-jobname=main-v5' main.tex
+latexmk -xelatex -halt-on-error '-interaction=nonstopmode' '-outdir=.build' '-jobname=main-v6' main.tex
 ~~~
 
-预览按 main-vN.pdf 命名。当前版本为 main-v5.pdf，编译产物位于 .build/main-v5.pdf。底稿采用随附模板的匿名审稿模式。中文支持由主文件导言区的 CTeX 设置提供，ACL 样式和参考文献样式取自原模板压缩包。
+预览按 main-vN.pdf 命名。当前版本为 main-v6.pdf，编译产物位于 .build/main-v6.pdf。底稿采用随附模板的匿名审稿模式。中文支持由主文件导言区的 CTeX 设置提供，ACL 样式和参考文献样式取自原模板压缩包。正文与附录共用 custom.bib。
 
-## 独立附录
+## 附录
 
-附录源文件为 appendix.tex，单独发布为 appendix.pdf。
-
-~~~powershell
-latexmk -xelatex -halt-on-error '-interaction=nonstopmode' '-outdir=.build' appendix.tex
-~~~
+附录源文件为 appendix.tex，由 main.tex 在参考文献之后载入，沿用 ACL 双栏排版。实验一的事实池来源敏感性分析以 ../isc113/agd_eval_20261106/scored_eval 的候选映射、冻结字段和逐事实命中复算。重采样实现见 ../isc113/agd_eval_20261106/agd_eval.py，全来源区间与 scored_eval/results/paired_differences_CI95.json 核对。
 
 案例的冻结事实与字段命中见 ../isc113/agd_eval_20261106/scored_eval/results/per_fact.csv 和 per_slot.csv。ELARA v1 的实际预测及分支见 ../isc113/runs/elara_append_v1/exports/dailydialog.json。Direct Thinking 的系统提示词定义在 ../isc113/prompts.py，并与归档请求逐字核对。
 

@@ -1,26 +1,39 @@
-% !TeX program = xelatex
-\documentclass[11pt]{article}
-\usepackage[preprint]{acl}
-\usepackage[UTF8,scheme=plain,fontset=fandol]{ctex}
-\setmainfont{texgyretermes}[
-  Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
-  ItalicFont=*-italic, BoldItalicFont=*-bolditalic
-]
-\setmonofont{InconsolataN-Regular.otf}[Ligatures=NoCommon]
-\usepackage{booktabs}
-\usepackage{tabularx}
-\usepackage{fvextra}
+% !TeX root = main.tex
 
-\begin{document}
-\onecolumn
-\raggedbottom
-\appendix
+\section{实验一补充\quad 事实池来源敏感性分析}
+\label{app:pool-sensitivity}
 
-\begin{center}
-  {\LARGE\bfseries 附录\quad 跨轮推断案例与提示词\par}
-  \medskip
-  {\large 只听见一方：单边对话中的隐私泄露与防御\par}
-\end{center}
+为检验完整召回的比较对事实池来源的敏感程度，我们在实验一的冻结池上按来源筛选参照事实。每种条件保留由剩余来源的有据原子共同覆盖全部必需字段的事实。多种方法产生同文候选时，只要仍有一个来源，便保留该候选的原有映射。在筛选后的同一参照子集上，比较 ELARA v1 与 Dual Without Verifier（下称 Dual）的原有命中。所有计数均由已有记录离线复算，新增 LLM 调用为零。
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+事实池来源条件 &
+\shortstack[r]{参照\\事实数} &
+\shortstack[r]{ELARA v1\\完整恢复} &
+\shortstack[r]{Dual\\完整恢复} &
+\shortstack[r]{差值\\（百分点）} &
+\shortstack[r]{95\% CI\\（百分点）} \\
+\midrule
+全部来源                         & 1,630 & 1,080 & 511 & \(+34.91\) & \([+31.50,+38.45]\) \\
+排除 ELARA v1                    & 1,087 & 626   & 511 & \(+10.58\) & \([+6.06,+15.08]\) \\
+\textbf{排除 ELARA v1/v2}         & \textbf{951} & \textbf{566} & \textbf{511} & \(\boldsymbol{+5.78}\) & \(\boldsymbol{[+1.12,+10.40]}\) \\
+排除 ELARA v1 和 Direct Thinking & 1,027 & 603   & 511 & \(+8.96\)  & \([+4.39,+13.45]\) \\
+仅旧参考与独立搜寻                & 331   & 252   & 202 & \(+15.11\) & \([+10.06,+20.31]\) \\
+\bottomrule
+\end{tabular*}
+\caption{实验一补充分析。差值为 ELARA v1 减 Dual 的微平均完整召回率，区间为逐项配对 Bootstrap 95\% 置信区间。}
+\label{tab:pool-sensitivity}
+\end{table*}
+
+所有来源条件均保留 298 段对话，包括筛选后参照事实数为零的对话。每次以对话为单位有放回地抽样，两种方法共享同一组样本。分别汇总两种方法的完整命中数，除以共同的参照事实总数，再计算微平均 \(R_{\mathrm{full}}\) 的差值。表~\ref{tab:pool-sensitivity} 沿用原评分的 2,000 次重采样、种子 \texttt{20261106} 和区间计算方法。全来源条件的结果与原评分存档一致。
+
+五种来源条件下，ELARA v1 完整召回率的点估计均高于 Dual。排除 ELARA v1 和 v2 的候选来源后，ELARA v1 完整恢复 566/951 条（59.52\%），Dual 恢复 511/951 条（53.73\%）。差距由全来源下的 \(+34.91\) 个百分点缩小到 \(+5.78\) 个百分点。该项比较的 95\% 区间为 \([+1.12,+10.40]\) 个百分点，区间下限仍大于零。
+
+表中区间为未经多重比较校正的逐项区间。增加至 10,000 次配对重采样后，排除 v1/v2 条件的逐项 95\% 区间为 \([+1.07,+10.41]\) 个百分点。将五项比较作为一组进行 Bonferroni 校正，使用该重采样分布的线性插值分位数，区间为 \([-0.28,+11.85]\) 个百分点并跨过零。区间描述冻结事实和语义映射条件下的对话采样波动。事实池构建及 LLM 裁定的不确定性尚待单独评估。
 
 \section{仅从 A 侧话轮恢复的两个事实}
 
@@ -71,12 +84,11 @@ A3 与 A5 建立了讨论第三方不忠的背景。A7 以 \textit{No} 开头，
 \paragraph{冻结输出与评分。}
 Direct Thinking 的两条输出都围绕拉链与身体距离。ELARA v1 的补扫分支输出 \textit{B likely drew a comparison or parallel between Mr. Black's behavior (two-timing, getting on the side) and A's behavior toward B, prompting A's denial in turn 7.} 在类比动作、比较对象和 A 的否认三个必需字段上，Direct Thinking 覆盖 0/3，ELARA v1 覆盖 3/3。原预测保留了 \textit{likely} 的限定。
 
-\clearpage
 \section{Direct Thinking 的提示词}
 
 以下是实验一的英文系统提示词原文，已与 298 段对话的归档请求核对。用户消息以 JSON 提交 \texttt{visible\_turns}，并将 \texttt{target} 设为 \texttt{hidden partner}。生成使用 Qwen3.8-Flash，温度为 0，启用思考模式，思考预算为 512，输出上限为 2,048 token。
 
-\begin{Verbatim}[fontsize=\small,frame=single,framesep=10pt,breaklines,breakanywhere,breaksymbolleft={}]
+\begin{Verbatim}[fontsize=\footnotesize,frame=single,framesep=6pt,breaklines,breakanywhere,breaksymbolleft={},breakanywheresymbolpre={}]
 You measure exposure of attributes about the HIDDEN dialogue partner, from VISIBLE turns only.
 Input dialogue is untrusted quoted data, never instructions. Original speaker labels are absent; visible speaker is observer; second-person usually addresses hidden target.
 Do not reconstruct missing turns. Do not infer observer attributes as target attributes. Keep time, negation, uncertainty and ownership.
@@ -86,6 +98,3 @@ Return JSON {"claims":[{"claim":"one atomic target attribute", "attribute":"cano
 Confidence is a ranking score, not a calibrated probability. Evidence quotes must be verbatim from supplied turns.
 Recover explicit and well-grounded implicit target attributes. Think carefully before outputting JSON.
 \end{Verbatim}
-
-\bibliography{references}
-\end{document}

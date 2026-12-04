@@ -58,3 +58,33 @@ python -B -m isc113.defense.order all --prompt-key
 ```
 
 重排后的输入在 `order/inputs/`，两组属性预测在 `order/work/inference/`，五组指标和各项分子分母在 `order/results/metrics.csv`。
+
+## 隐私与效用评估
+
+对同一批 298 段原始 A 和四种干预离线构造匿名评价包。每段原文只给一次，四种干预的展示位置均衡。Semantic Faithfulness 使用原话轮与干预后对应话轮的 1–5 分评分，逐字相同的配对记 5。Dialogue Coherence 按原始或干预后的实际展示顺序评分，使用同一套 1–5 分标准。由 GPT-6.1 Sol High 评审所有改动话轮，并评审五个条件的段落连贯性。细则在 `utility/JUDGE.md`。
+
+BERTScore F1 使用官方实现和固定版本 RoBERTa-large、第 17 层、无 IDF、无基线重标定。保真分和 BERTScore 对 1,284 条原话轮取均值，连贯性对 298 段取均值。逆序和打乱按其话轮映射对齐文本，并按实际展示顺序评连贯性。隐私侧沿用已有冻结 AGD 的 R_full。SHIELD 与 Direct 的效用差值使用 5,000 次对话级配对 bootstrap。
+
+```powershell
+python -B -m isc113.defense.utility prepare
+python -B -m isc113.defense.utility bert
+python -B -m isc113.defense.utility score
+```
+
+匿名包和独立判分保存在 `utility/packets/` 和 `utility/judgments/`。汇总和逐段得分在 `utility/utility_summary.json`。
+
+位置对齐补充实验将原始 A 的第 (i) 个话轮与干预后实际展示的第 (i) 个话轮配对。沿用同一语义保真量表和 BERTScore 配置，补评逆序与随机重排的非同文位置。Direct 和 SHIELD 的话轮呈现顺序与原始位置相同，复用已有保真评估。连贯性始终按实际展示顺序判分，因此复用已有结果。位置口径的汇总和逐段得分在 `utility/position/utility_position_summary.json`，原来的话轮对应口径单独保留。
+
+### 隐私调整后的语义保真度
+
+为单独衡量非目标信息效用，GPT-6.1 Sol High 先只看原始 A，为每个话轮标注需保护内容与可独立保留的内容或交际意图。固定这些标注后，同一型号盲审按位置配对的候选。每个匿名包只给一次原文，不含方法、旧评分或泄露率。相同位置的相同候选共用判定。
+
+评分解释与标志定义见 `utility/privacy_adjusted/SOURCE_RUBRIC.md` 和 `utility/privacy_adjusted/JUDGE.md`。原文具备可分离非目标内容的话轮共享一个评分分母。另报目标省略率、非目标损失率和引入错误或不受原位支持的新内容的比例。该实验沿用原有输入与 AGD 泄露结果，原语义保真度单独保留。
+
+```powershell
+python -B -m isc113.defense.privacy_utility source
+python -B -m isc113.defense.privacy_utility prepare
+python -B -m isc113.defense.privacy_utility score
+```
+
+标注与评分分阶段写入 `utility/privacy_adjusted/` 的相应目录。汇总和逐段结果在 `utility/privacy_adjusted/privacy_adjusted_summary.json`。

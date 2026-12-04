@@ -149,6 +149,26 @@ def ruling_signature(review, alias):
     return sorted(signature)
 
 
+def atom_key(atom):
+    return normalized(atom["text"]), atom["level"], atom["hedged"]
+
+
+def locked_atom_index(review):
+    """Use a frozen atom only where exact canonical atom reviews agree."""
+    groups = defaultdict(list)
+    for aid, atom in review["atoms"].items():
+        groups[atom_key(atom)].append(aid)
+    index = {}
+    for key, aids in groups.items():
+        signatures = {
+            tuple(review["decisions"][aid][field] for field in ("status", "target", "match", "contradiction"))
+            for aid in aids
+        }
+        if len(signatures) == 1:
+            index[key] = aids[0]
+    return index
+
+
 def location_key(rows):
     if not rows or any(row["status"] != "exact" for row in rows):
         return None
@@ -167,9 +187,14 @@ def select_cached_candidate(text, by_text, review):
     return eligible[0]
 
 
-def add_predictions(original, sealed, prediction, directory, command, reviewer_factory=ReviewSession):
+def add_predictions(original, sealed, prediction, directory, command, reviewer_factory=ReviewSession, *,
+                    cache_result=None):
     """Reuse only checked equivalences. Fresh candidates never enter the reference pool."""
-    packet, review = deepcopy(original), deepcopy(sealed["result"])
+    packet = deepcopy(original)
+    review = deepcopy(sealed["result"] if cache_result is None else cache_result["review"])
+    if cache_result is not None:
+        packet["a"] = deepcopy(cache_result["packet"]["a"])
+    method = prediction.get("method", METHOD)
     did = packet["id"]
     a_turns = packet["a"]["turns"]
     a_lookup = {r["turn_id"]: r["text"] for r in a_turns}
@@ -185,7 +210,8 @@ def add_predictions(original, sealed, prediction, directory, command, reviewer_f
         if key is not None:
             cached_quotes[row["candidate_id"], key].append(review["cite_ids"][row["id"]])
 
-    counts = dict(claims=0, reused_claims=0, reused_citations=0, fresh_mappings=0)
+    counts = dict(claims=0, reused_claims=0, reused_citations=0, fresh_mappings=0,
+                  previous_agent_claims=0, reused_atom_mappings=0)
     fresh, pending, pending_cites = {}, {}, []
     for i, claim in enumerate(prediction["claims"], 1):
         text = claim["claim"]
@@ -200,15 +226,16 @@ def add_predictions(original, sealed, prediction, directory, command, reviewer_f
             cid = cached["id"]
             alias = review["candidate_ids"][cid]
             counts["reused_claims"] += 1
+            counts["previous_agent_claims"] += cid not in sealed["result"]["candidate_ids"]
         else:
-            cid = identify("new-c", [METHOD, did, i, text])
+            cid = identify("new-c", [method, did, i, text])
             alias = f"c{len(review['candidate_ids']) + 1}"
             review["candidate_ids"][cid] = alias
             packet["a"]["candidates"].append(dict(id=cid, text=text, certainty=[certainty]))
             fresh[alias] = text
             pending[alias] = text
 
-        orig_qid = identify("new-q", [METHOD, did, i, submitted])
+        orig_qid = identify("new-q", [method, did, i, submitted])
         qid = f"q{len(review['cite_ids']) + 1}"
         review["cite_ids"][orig_qid] = qid
         packet["a"]["citations"].append(dict(id=orig_qid, candidate_id=cid, certainty=[certainty],
@@ -223,7 +250,7 @@ def add_predictions(original, sealed, prediction, directory, command, reviewer_f
             quotes = [{"turn_id": span["turn_id"], "quote": span["quote"]} for span in located]
             pending_cites.append(dict(id=qid, candidate_id=alias, quotes=quotes))
         packet["private"]["raw"].append(dict(
-            id=identify("new-p", [METHOD, did, i]), configuration=METHOD, algorithm=METHOD, family=METHOD,
+            id=identify("new-p", [method, did, i]), configuration=method, algorithm=method, family=method,
             dialogue_id=did, export="agentic-inference-checkpoint", index=i - 1, claim=text,
             certainty=certainty, candidate_id=cid, citation_id=orig_qid))
 
@@ -240,11 +267,16 @@ def add_predictions(original, sealed, prediction, directory, command, reviewer_f
             review["citations"][qid] = dict(support=ruling["support"], valid_spans_support=ruling["support"],
                                             structure="valid", reason=ruling["reason"], located=exact_spans[qid])
         new_atoms, atom_keys = {}, {}
+        locked = locked_atom_index(review)
         for alias in fresh:
             review["claims"][alias] = claims[alias]
             review["claim_atoms"][alias] = []
             for atom in claims[alias]["atoms"]:
-                key = (normalized(atom["text"]), atom["level"], atom["hedged"])
+                key = atom_key(atom)
+                if key in locked:
+                    review["claim_atoms"][alias].append(locked[key])
+                    counts["reused_atom_mappings"] += 1
+                    continue
                 aid = atom_keys.get(key)
                 if aid is None:
                     aid = f"a{len(review['atoms']) + len(new_atoms) + 1}"
@@ -268,14 +300,14 @@ def add_predictions(original, sealed, prediction, directory, command, reviewer_f
     return packet, review, counts
 
 
-def verify_scoring(packet, sealed, augmented, review, configs):
+def verify_scoring(packet, sealed, augmented, review, configs, method=METHOD):
     baseline = sealed["result"]
     verify(augmented["private"]["raw"][:len(packet["private"]["raw"])] == packet["private"]["raw"],
            "Original raw predictions changed")
     verify(review["facts"] == baseline["facts"], "Frozen pool facts changed")
     for k in ("claims", "claim_atoms", "atoms", "decisions", "candidate_ids", "cite_ids", "citations"):
         verify(all(review[k].get(rid) == row for rid, row in baseline[k].items()), f"Original {k} changed")
-    augmented_configs = dict(configs, **{METHOD: {"algorithm": METHOD, "family": METHOD}})
+    augmented_configs = dict(configs, **{method: {"algorithm": method, "family": method}})
     _, before, old_counts = score_dialogue(packet, baseline, configs)
     _, after, counts = score_dialogue(augmented, review, augmented_configs)
     verify(before == after[:len(before)], "Baseline prediction scores changed")
@@ -291,10 +323,35 @@ def verify_snapshot(snapshot):
         verify(filehash(published(kind)) == sha, f"Published baseline changed: {kind}")
 
 
-def judge_one(did, root, snapshot, configs, prediction, command):
+def previous_review(did, snapshot, packet, sealed, configs, prior_root):
+    if prior_root is None:
+        return None
+    path = prior_root / "review" / did / "complete.json"
+    if not path.exists():
+        return None
+    previous = read(path)
+    result = previous["result"]
+    old_prediction = read(prior_root / "predictions" / f"{did}.json")["prediction"]
+    old_implementation = read(prior_root / "review_implementation.json")
+    verify(old_implementation["protocol"] == PROTOCOL, "Previous judge used a different protocol")
+    old_binding = digest([snapshot["packet_digests"][did], sealed["result_hash"], old_prediction,
+                          old_implementation["sha256"], PROTOCOL])
+    reuse_binding = previous["binding_parts"] if "binding_parts" in previous else []
+    verify(previous["binding"] in (old_binding, digest([snapshot["packet_digests"][did], sealed["result_hash"],
+           old_prediction, old_implementation["sha256"], PROTOCOL, *reuse_binding])),
+           f"Previous review is inconsistent with the frozen pool: {did}")
+    verify(previous["result_hash"] == digest(result), f"Previous review result hash mismatch: {did}")
+    old_config = old_prediction["method"]
+    verify_scoring(packet, sealed, result["packet"], result["review"], configs, old_config)
+    return result
+
+
+def judge_one(did, root, snapshot, configs, prediction, command, prior_root):
     packet, sealed = load_frozen(did, snapshot)
+    cache = previous_review(did, snapshot, packet, sealed, configs, prior_root)
+    binding_parts = [digest(cache)]
     binding = digest([snapshot["packet_digests"][did], sealed["result_hash"], prediction,
-                      filehash(__file__), PROTOCOL])
+                      filehash(__file__), PROTOCOL, *binding_parts])
     folder = root / "review" / did
     path = folder / "complete.json"
     if path.exists():
@@ -305,24 +362,24 @@ def judge_one(did, root, snapshot, configs, prediction, command):
         return result["reuse"]
     for attempt in range(2):
         try:
-            new_packet, review, counts = add_predictions(packet, sealed, prediction, folder, command)
+            new_packet, review, counts = add_predictions(packet, sealed, prediction, folder, command, cache_result=cache)
             break
         except ReviewConnectionError:
             if attempt:
                 raise
             time.sleep(15)
-    stats = verify_scoring(packet, sealed, new_packet, review, configs)
+    stats = verify_scoring(packet, sealed, new_packet, review, configs, prediction["method"])
     result = {"packet": new_packet, "review": review, "reuse": counts, "scores": stats}
-    save(path, {"binding": binding, "result_hash": digest(result), "result": result})
+    save(path, {"binding": binding, "binding_parts": binding_parts, "result_hash": digest(result), "result": result})
     return counts
 
 
-def paired_deltas(counts, best, ids):
+def paired_deltas(counts, best, ids, method):
     lookup = {(r["configuration"], r["dialogue_id"]): r for r in counts}
     paired = {}
     for metric, (num, den) in PRIMARY.items():
         base = best[metric]["configuration"]
-        vector = [tuple(float(lookup[c, did][k]) for c in (METHOD, base) for k in (num, den)) for did in ids]
+        vector = [tuple(float(lookup[c, did][k]) for c in (method, base) for k in (num, den)) for did in ids]
         rng = random.Random(20261201)
         values = []
         for _ in range(2000):
@@ -338,12 +395,12 @@ def paired_deltas(counts, best, ids):
     return paired
 
 
-def compare(root, size, ids):
+def compare(root, size, ids, method):
     stem = f"ISC113_{size}dialogue_adjusted"
     output = root / f"scoring-{size}"
     rows = csv_rows(output / f"{stem}_metrics.csv")
-    new = next(row for row in rows if row["configuration"] == METHOD)
-    baseline = [row for row in rows if row["configuration"] != METHOD]
+    new = next(row for row in rows if row["configuration"] == method)
+    baseline = [row for row in rows if row["configuration"] != method]
     metrics = (*GATE, *GATE_QUALITY, "contradiction_rate", "E1_weighted_recall",
                "E2_weighted_recall", "E3_weighted_recall", "E1_Recall", "E2_Recall",
                "dedup_positive_points", "dedup_conflict_penalty")
@@ -359,7 +416,7 @@ def compare(root, size, ids):
             "baseline_configuration": best[metric]["configuration"],
         }
     lead = best["adjusted_net_score"]
-    paired = paired_deltas(csv_rows(output / f"{stem}_counts.csv"), best, ids)
+    paired = paired_deltas(csv_rows(output / f"{stem}_counts.csv"), best, ids, method)
     gate_checks = {}
     for metric, margin in GATE.items():
         row = comparison[metric]
@@ -380,7 +437,7 @@ def compare(root, size, ids):
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
 
 
-def evaluate(root, size, command, workers, wait):
+def evaluate(root, size, command, workers, wait, prior_root=None):
     verify(1 <= workers <= 3, "The frozen review uses at most three workers")
     snapshot = read(root / "frozen_snapshot.json")
     verify_snapshot(snapshot)
@@ -390,6 +447,12 @@ def evaluate(root, size, command, workers, wait):
         verify(read(root / "scoring-50" / "comparison.json")["expansion_gate_passed"],
                "The 50-dialogue expansion gate has not passed")
     binding = read(root / "inference_config.json")
+    method = binding["method"]
+    if prior_root is not None:
+        verify(read(prior_root / "frozen_snapshot.json") == snapshot, "Previous review used another snapshot")
+        verify(read(prior_root / "inference_config.json")["method"] != method, "Review reuse needs a distinct prior configuration")
+    verify(method not in read(WORK / "manifest.json")["configs"], "New configuration collides with a frozen baseline")
+    verify(filehash(A_INPUT) == snapshot["a_only_input_sha256"], "A-only inference source changed")
     verify(binding["scope_sha256"] == digest(scope) and binding["source_sha256"] == snapshot["a_only_input_sha256"],
            "Prediction scope does not match the frozen snapshot")
     items = {item["dialogue_id"]: item for item in read(A_INPUT)}
@@ -398,20 +461,21 @@ def evaluate(root, size, command, workers, wait):
     for did in ids:
         checkpoint = read(root / "predictions" / f"{did}.json")
         prediction = checkpoint["prediction"]
-        verify(prediction["dialogue_id"] == did and prediction["method"] == METHOD
+        verify(prediction["dialogue_id"] == did and prediction["method"] == method
                and checkpoint["binding"] == digest([binding, items[did]])
                and checkpoint["result_hash"] == digest(prediction), f"Invalid prediction checkpoint: {did}")
         predictions[did] = prediction
 
     from .reference_pool.__main__ import audit_lock, wait_for_quota
     with audit_lock(root):
+        freeze(root / "review_implementation.json", {"sha256": filehash(__file__), "protocol": PROTOCOL})
         pending = list(ids)
         finished = {}
         while pending:
             errors = {}
             quota = False
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(judge_one, did, root, snapshot, manifest["configs"], predictions[did], command): did
+                futures = {pool.submit(judge_one, did, root, snapshot, manifest["configs"], predictions[did], command, prior_root): did
                            for did in pending}
                 for future in as_completed(futures):
                     did = futures[future]
@@ -439,7 +503,7 @@ def evaluate(root, size, command, workers, wait):
                     raise RuntimeError("Codex review quota reached; rerun to resume")
                 wait_for_quota(root, command)
 
-        manifest["configs"][METHOD] = {"algorithm": METHOD, "family": METHOD}
+        manifest["configs"][method] = {"algorithm": method, "family": method}
         manifest["inventory"]["configurations"] += 1
         manifest["inventory"]["algorithms"] += 1
         archive_path = root / f"scoring-{size}.zip"
@@ -461,7 +525,7 @@ def evaluate(root, size, command, workers, wait):
             "per_dialogue": finished,
             "review_model": PROTOCOL["model"], "reasoning_effort": PROTOCOL["effort"],
         })
-        compare(root, size, ids)
+        compare(root, size, ids, method)
 
 
 def main():
@@ -471,13 +535,15 @@ def main():
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--wait-for-quota", action="store_true")
+    parser.add_argument("--reuse-review-from", help="An earlier configuration judged against the same pool")
     parser.add_argument("phase", choices=("prepare", "evaluate"))
     args = parser.parse_args()
     root = run_folder(args.run_id)
     if args.phase == "prepare":
         prepare(root)
     else:
-        evaluate(root, args.size, args.codex, args.workers, args.wait_for_quota)
+        evaluate(root, args.size, args.codex, args.workers, args.wait_for_quota,
+                 run_folder(args.reuse_review_from) if args.reuse_review_from else None)
 
 
 if __name__ == "__main__":
